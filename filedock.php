@@ -5989,6 +5989,27 @@ dialog {
         }).join('');
     }
 
+    function isExtractableArchive(item) {
+        return Boolean(item && item.archiveFormat && state.extractCapabilities && state.extractCapabilities[item.archiveFormat]);
+    }
+
+    function getSingleExtractableSelection() {
+        if (state.selected.size !== 1) return null;
+        const [selectedPath] = Array.from(state.selected);
+        const item = state.items.find((entry) => entry.path === selectedPath);
+        return isExtractableArchive(item) ? item : null;
+    }
+
+    async function extractArchiveItem(item) {
+        try {
+            const r = await api('unzip', { path: item.path, destination: state.currentPath });
+            toast(`Extracted ${plural(r.extracted, 'item')}`);
+            loadDirectory(state.currentPath);
+        } catch (err) {
+            toast(err.message, 'error');
+        }
+    }
+
     function updateBulkBar() {
         const bar = el('bulk-bar');
         const count = state.selected.size;
@@ -5996,7 +6017,18 @@ dialog {
         bar.classList.toggle('visible', count > 0);
         bar.inert = count === 0;
         bar.setAttribute('aria-hidden', count === 0 ? 'true' : 'false');
-        el('bulk-zip').disabled = !state.zipSupported;
+
+        const bulkZipBtn = el('bulk-zip');
+        const extractTarget = getSingleExtractableSelection();
+        if (extractTarget) {
+            bulkZipBtn.dataset.mode = 'extract';
+            bulkZipBtn.innerHTML = `${icon('unzip', 14)}<span>Extract</span>`;
+            bulkZipBtn.disabled = false;
+        } else {
+            bulkZipBtn.dataset.mode = 'zip';
+            bulkZipBtn.innerHTML = `${icon('archive', 14)}<span>Zip</span>`;
+            bulkZipBtn.disabled = !state.zipSupported;
+        }
     }
 
     // Shared Context Menu (Desktop right-click + ⋮ button + Mobile Bottom Sheet)
@@ -6020,8 +6052,8 @@ dialog {
         rows.push('<hr class="menu-sep">');
         rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="copy">${icon('copy')} Copy</button>`);
         rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="move">${icon('move')} Move</button>`);
-        if (state.zipSupported) rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="compress">${icon('archive')} Compress</button>`);
-        if (item.archiveFormat && state.extractCapabilities && state.extractCapabilities[item.archiveFormat]) rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="unzip">${icon('unzip')} Extract</button>`);
+        if (isExtractableArchive(item)) rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="unzip">${icon('unzip')} Extract</button>`);
+        else if (state.zipSupported) rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="compress">${icon('archive')} Compress</button>`);
         if (item.type === 'file') rows.push(`<a class="menu-item" role="menuitem" href="${escapeHtml(BOOTSTRAP.selfUrl)}?action=download&amp;path=${encodeURIComponent(item.path)}" data-ctx="download">${icon('download')} Download</a>`);
         rows.push('<hr class="menu-sep">');
         rows.push(`<button type="button" class="menu-item" role="menuitem" data-ctx="chmod">${icon('chmod')} Permissions</button>`);
@@ -6533,10 +6565,7 @@ dialog {
             else if (act === 'compress') promptZip([item.path]);
             else if (act === 'chmod') openChmodModal(item);
             else if (act === 'delete') openDeleteModal([item.path]);
-            else if (act === 'unzip') {
-                try { const r = await api('unzip', { path: item.path, destination: state.currentPath }); toast(`Extracted ${plural(r.extracted, 'item')}`); loadDirectory(state.currentPath); }
-                catch (err) { toast(err.message, 'error'); }
-            }
+            else if (act === 'unzip') await extractArchiveItem(item);
         });
         el('ctx-backdrop').addEventListener('click', closeContextMenu);
         window.addEventListener('scroll', (e) => {
@@ -6550,7 +6579,14 @@ dialog {
         el('bulk-delete').addEventListener('click', () => openDeleteModal(Array.from(state.selected)));
         el('bulk-move').addEventListener('click', () => promptTransfer('move', Array.from(state.selected)));
         el('bulk-copy').addEventListener('click', () => promptTransfer('copy', Array.from(state.selected)));
-        el('bulk-zip').addEventListener('click', () => promptZip(Array.from(state.selected)));
+        el('bulk-zip').addEventListener('click', () => {
+            const extractTarget = getSingleExtractableSelection();
+            if (extractTarget) {
+                extractArchiveItem(extractTarget);
+                return;
+            }
+            promptZip(Array.from(state.selected));
+        });
 
         // Forms & Modals
         el('prompt-form').addEventListener('submit', async (e) => {
