@@ -6,7 +6,7 @@
 
 [![PHP 7.4–8.x](https://badgen.net/badge/PHP/7.4-8.x/4F5B93)](https://www.php.net/)
 [![Zero Dependencies](https://badgen.net/badge/Dependencies/Zero/0F766E)](#why-filedock)
-[![Single File](https://badgen.net/badge/Single-File/~265%20KB/111317)](#quick-start)
+[![Single File](https://badgen.net/badge/Single-File/~276%20KB/111317)](#quick-start)
 [![MIT License](https://badgen.net/badge/License/MIT/646B78)](LICENSE)
 
 <picture>
@@ -47,7 +47,7 @@ FileDock is written in strict-typed PHP 7.4–8.x (`declare(strict_types=1);`) u
 
 2. **Open in Browser:** Visit `https://your-domain.com/filedock.php`.
 
-3. **Sign In & Set Password:** Log in with the default password `admin`. FileDock will prompt you to set a new password (minimum 8 characters) and store its bcrypt hash in `.filedock-auth.php` (`0600`).
+3. **First-Run Setup:** On your first visit (when `.filedock-auth.php` does not exist yet), FileDock presents an **Initial Setup** screen. Create a strong administrator password (minimum 8 characters) and confirm it — FileDock will store its bcrypt hash in `.filedock-auth.php` (`0600`) and sign you in automatically. Subsequent visits will use the standard login screen.
 
 ---
 
@@ -91,6 +91,12 @@ You can rename `filedock.php` to any filename (such as `ops-panel.php` or `files
 ---
 
 ## Changelog
+
+### v1.2.0
+
+- **First-Run Setup:** Remove the hardcoded default `admin` password and introduce a dedicated **Initial Setup** flow when `.filedock-auth.php` does not exist yet, requiring an administrator password (minimum 8 characters) with confirmation before signing in.
+- **Security & Auth:** Enforce current-password verification against `.filedock-auth.php` during `change_password`, refresh `fm_last_rotated_at` alongside `session_regenerate_id(true)`, and validate CSRF tokens across both setup and login submissions.
+- **Testing:** Update HTTP end-to-end integration tests (`tests/HttpE2ETest.php`) to cover First-Run Setup validation, `.filedock-auth.php` creation, and `change_password` verification.
 
 ### v1.1.0
 

@@ -55,28 +55,39 @@ function runHttpE2ETests(TestContext $ctx, string $sourceFile, string $tempDir):
 
         $cookieJar = $tempDir . DIRECTORY_SEPARATOR . 'cookies.txt';
 
-        // 1. Unauthenticated GET returns login page with CSRF token
-        $loginPage = httpRequest('GET', $baseUrl, null, $cookieJar);
-        $ctx->assertSame(200, $loginPage['status'], 'GET unauthenticated returns 200 login page');
-        $loginCsrf = '';
-        if (preg_match('/name="csrf_token"\s+value="([a-f0-9]+)"/i', $loginPage['body'], $m)) {
-            $loginCsrf = $m[1];
+        // 1. Unauthenticated GET on fresh install returns First-Run Setup page with CSRF token
+        $setupPage = httpRequest('GET', $baseUrl, null, $cookieJar);
+        $ctx->assertSame(200, $setupPage['status'], 'GET unauthenticated returns 200 setup page');
+        $ctx->assertTrue(strpos($setupPage['body'], 'name="fm_setup_submit"') !== false, 'Setup page renders fm_setup_submit form');
+        $setupCsrf = '';
+        if (preg_match('/name="csrf_token"\s+value="([a-f0-9]+)"/i', $setupPage['body'], $m)) {
+            $setupCsrf = $m[1];
         }
-        $ctx->assertTrue($loginCsrf !== '', 'Login page embeds CSRF token');
+        $ctx->assertTrue($setupCsrf !== '', 'Setup page embeds CSRF token');
 
         // 2. Unauthenticated API POST is rejected (401)
-        $unauthApi = httpJsonPost($baseUrl, ['action' => 'list', 'csrf_token' => $loginCsrf], $cookieJar);
+        $unauthApi = httpJsonPost($baseUrl, ['action' => 'list', 'csrf_token' => $setupCsrf], $cookieJar);
         $ctx->assertSame(401, $unauthApi['status'], 'Unauthenticated POST API returns 401');
 
-        // 3. Login with default password ("admin")
-        $loginResp = httpFormPost($baseUrl, [
-            'fm_login_submit' => '1',
-            'csrf_token' => $loginCsrf,
-            'password' => 'admin',
+        // 3. First-Run Setup rejects mismatched passwords
+        $badSetup = httpFormPost($baseUrl, [
+            'fm_setup_submit' => '1',
+            'csrf_token' => $setupCsrf,
+            'password' => 'InitialPass123!',
+            'confirm_password' => 'MismatchPass123!',
         ], $cookieJar);
-        $ctx->assertSame(302, $loginResp['status'], 'Valid login returns 302 redirect');
+        $ctx->assertSame(200, $badSetup['status'], 'Mismatched setup passwords return 200 with error');
 
-        // 4. Fetch authenticated app page & extract BOOTSTRAP JSON
+        // 4. Valid First-Run Setup creates .filedock-auth.php and signs in
+        $setupResp = httpFormPost($baseUrl, [
+            'fm_setup_submit' => '1',
+            'csrf_token' => $setupCsrf,
+            'password' => 'InitialPass123!',
+            'confirm_password' => 'InitialPass123!',
+        ], $cookieJar);
+        $ctx->assertSame(302, $setupResp['status'], 'Valid first-run setup returns 302 redirect');
+
+        // 5. Fetch authenticated app page & extract BOOTSTRAP JSON
         $appPage = httpRequest('GET', $baseUrl, null, $cookieJar);
         $ctx->assertSame(200, $appPage['status'], 'GET authenticated app page returns 200');
         $bootstrap = null;
@@ -86,23 +97,30 @@ function runHttpE2ETests(TestContext $ctx, string $sourceFile, string $tempDir):
         $ctx->assertTrue(is_array($bootstrap) && !empty($bootstrap['csrfToken']), 'Authenticated page provides BOOTSTRAP.csrfToken');
         $csrf = is_array($bootstrap) ? (string) $bootstrap['csrfToken'] : '';
 
-        // 5. Invalid CSRF token is rejected with 403
+        // 6. Invalid CSRF token is rejected with 403
         $badCsrf = httpJsonPost($baseUrl, ['action' => 'list', 'csrf_token' => 'invalid_token_000'], $cookieJar);
         $ctx->assertSame(403, $badCsrf['status'], 'Invalid CSRF token rejected with 403');
 
-        // 6. Change default password if required
-        if (!empty($bootstrap['mustChangePassword'])) {
-            $cp = httpJsonPost($baseUrl, [
-                'action' => 'change_password',
-                'csrf_token' => $csrf,
-                'currentPassword' => 'admin',
-                'newPassword' => 'TestPass123!',
-                'confirmPassword' => 'TestPass123!',
-            ], $cookieJar);
-            $ctx->assertTrue($cp['status'] === 200 && !empty($cp['json']['ok']), 'Default password changed via change_password');
-            if (!empty($cp['json']['data']['csrfToken'])) {
-                $csrf = (string) $cp['json']['data']['csrfToken'];
-            }
+        // 7. Change password via change_password (wrong current password rejected, valid accepted)
+        $badCp = httpJsonPost($baseUrl, [
+            'action' => 'change_password',
+            'csrf_token' => $csrf,
+            'currentPassword' => 'WrongCurrentPass!',
+            'newPassword' => 'TestPass123!',
+            'confirmPassword' => 'TestPass123!',
+        ], $cookieJar);
+        $ctx->assertTrue($badCp['status'] >= 400 && empty($badCp['json']['ok']), 'change_password rejects wrong current password');
+
+        $cp = httpJsonPost($baseUrl, [
+            'action' => 'change_password',
+            'csrf_token' => $csrf,
+            'currentPassword' => 'InitialPass123!',
+            'newPassword' => 'TestPass123!',
+            'confirmPassword' => 'TestPass123!',
+        ], $cookieJar);
+        $ctx->assertTrue($cp['status'] === 200 && !empty($cp['json']['ok']), 'Password changed via change_password');
+        if (!empty($cp['json']['data']['csrfToken'])) {
+            $csrf = (string) $cp['json']['data']['csrfToken'];
         }
 
         // 7. list

@@ -6,7 +6,7 @@
  * Designed for shared hosting, VPS, and local environments using native PHP SPL and standard extensions.
  *
  * @package   FileDock
- * @version   1.0.0
+ * @version   1.2.0
  * @author    Mahyar Dayani <Mahyar.Dayani@Gmail.com>
  * @copyright 2026 Mahyar Dayani
  * @license   MIT https://opensource.org/licenses/MIT
@@ -21,9 +21,7 @@ declare(strict_types=1);
 $CONFIG = [
     // Set to false to disable login authentication (for local development only).
     'AUTH_ENABLED' => true,
-    // Default bcrypt password hash for initial setup only. Default password: "admin"
-    // Custom passwords are stored in .filedock-auth.php next to this script.
-    'DEFAULT_PASSWORD_HASH' => '$2y$10$YxbKyw4gpR38J1jPNLPaLuyGDigce98mpM.QfXyG9V62NwvwCQT2u',
+    // Authentication credentials are created on first run and stored in .filedock-auth.php next to this script.
     // Root directory to jail all file operations into. Defaults to this script's directory.
     'ROOT_DIR' => __DIR__,
     // Default timezone for date formatting.
@@ -324,9 +322,6 @@ final class PathGuard
  */
 final class AuthManager
 {
-    /** @var string */
-    private const BUILTIN_DEFAULT_HASH = '$2y$10$YxbKyw4gpR38J1jPNLPaLuyGDigce98mpM.QfXyG9V62NwvwCQT2u';
-
     /** @var int */
     private const MAX_FAILED_ATTEMPTS = 5;
 
@@ -346,9 +341,6 @@ final class AuthManager
     private bool $authEnabled;
 
     /** @var string */
-    private string $defaultPasswordHash;
-
-    /** @var string */
     private string $authFilePath;
 
     /** @var string */
@@ -358,13 +350,11 @@ final class AuthManager
      * Initialize authentication manager and start hardened PHP session.
      *
      * @param bool $authEnabled
-     * @param string $defaultPasswordHash
      * @param string $authFilePath
      */
-    public function __construct(bool $authEnabled, string $defaultPasswordHash, string $authFilePath = '')
+    public function __construct(bool $authEnabled, string $authFilePath = '')
     {
         $this->authEnabled = $authEnabled;
-        $this->defaultPasswordHash = $defaultPasswordHash;
         $this->authFilePath = $authFilePath !== ''
             ? $authFilePath
             : __DIR__ . DIRECTORY_SEPARATOR . PathGuard::AUTH_FILENAME;
@@ -396,6 +386,21 @@ final class AuthManager
     }
 
     /**
+     * Determine whether initial first-run password setup is required.
+     *
+     * @return bool
+     */
+    public function needsSetup(): bool
+    {
+        if (!$this->authEnabled) {
+            return false;
+        }
+
+        $data = $this->readAuthData();
+        return $data['hash'] === '';
+    }
+
+    /**
      * Check whether the user must replace the built-in default password.
      *
      * @return bool
@@ -420,9 +425,55 @@ final class AuthManager
     }
 
     /**
+     * Create the initial administrator password during first-run setup and sign in.
+     *
+     * @param string $newPassword
+     * @param string $confirmPassword
+     * @param bool $rememberMe
+     * @return bool
+     */
+    public function setupPassword(string $newPassword, string $confirmPassword, bool $rememberMe = false): bool
+    {
+        $this->lastError = '';
+        if (!$this->authEnabled) {
+            return true;
+        }
+
+        if (!$this->needsSetup()) {
+            $this->lastError = 'Initial setup has already been completed.';
+            return false;
+        }
+
+        if (strlen($newPassword) < self::MIN_PASSWORD_LENGTH) {
+            $this->lastError = 'Password must be at least ' . self::MIN_PASSWORD_LENGTH . ' characters.';
+            return false;
+        }
+
+        if (!hash_equals($newPassword, $confirmPassword)) {
+            $this->lastError = 'Password and confirmation do not match.';
+            return false;
+        }
+
+        $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
+        if (!is_string($newHash) || $newHash === '') {
+            $this->lastError = 'Failed to generate password hash.';
+            return false;
+        }
+
+        if (!$this->writeAuthData($newHash, 0, 0)) {
+            $this->lastError = 'Unable to write "' . PathGuard::baseName($this->authFilePath) . '" (directory is not writable).';
+            return false;
+        }
+
+        $this->establishAuthenticatedSession($rememberMe);
+        return true;
+    }
+
+    /**
      * Verify password against active hash with brute-force lockout protection.
      *
      * @param string $password
+     * @param bool $rememberMe
      * @return bool
      */
     public function login(string $password, bool $rememberMe = false): bool
@@ -433,6 +484,11 @@ final class AuthManager
         }
 
         $data = $this->readAuthData();
+        if ($data['hash'] === '') {
+            $this->lastError = 'Initial setup required. Please create an administrator password.';
+            return false;
+        }
+
         $now = time();
 
         if ($data['locked_until'] > $now) {
@@ -446,8 +502,7 @@ final class AuthManager
             $data['locked_until'] = 0;
         }
 
-        $activeHash = $data['hash'] !== '' ? $data['hash'] : $this->defaultPasswordHash;
-        if ($activeHash === '' || !password_verify($password, $activeHash)) {
+        if (!password_verify($password, $data['hash'])) {
             $attempts = $data['failed_attempts'] + 1;
             $lockedUntil = 0;
             if ($attempts >= self::MAX_FAILED_ATTEMPTS) {
@@ -462,16 +517,26 @@ final class AuthManager
         }
 
         if ($data['failed_attempts'] > 0 || $data['locked_until'] > 0) {
-            if ($data['hash'] !== '' || is_file($this->authFilePath)) {
-                $this->writeAuthData($data['hash'], 0, 0);
-            }
+            $this->writeAuthData($data['hash'], 0, 0);
         }
 
+        $this->establishAuthenticatedSession($rememberMe);
+        return true;
+    }
+
+    /**
+     * Initialize an authenticated session with fresh CSRF token and optional remember-me cookie.
+     *
+     * @param bool $rememberMe
+     * @return void
+     */
+    private function establishAuthenticatedSession(bool $rememberMe): void
+    {
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_regenerate_id(true);
         }
         $_SESSION['fm_authenticated'] = true;
-        $_SESSION['fm_must_change_password'] = !$this->hasCustomPassword($data);
+        $_SESSION['fm_must_change_password'] = false;
         $_SESSION['fm_csrf_token'] = bin2hex(random_bytes(32));
         $_SESSION['fm_last_rotated_at'] = time();
 
@@ -483,8 +548,6 @@ final class AuthManager
             unset($_SESSION['fm_remember'], $_SESSION['fm_expires_at']);
             $this->issueSessionCookie(0);
         }
-
-        return true;
     }
 
     /**
@@ -505,11 +568,8 @@ final class AuthManager
         }
 
         $data = $this->readAuthData();
-        if (!$this->mustChangePassword()) {
-            $activeHash = $data['hash'] !== '' ? $data['hash'] : $this->defaultPasswordHash;
-            if ($currentPassword === '' || $activeHash === '' || !password_verify($currentPassword, $activeHash)) {
-                throw new \InvalidArgumentException('Current password is incorrect.');
-            }
+        if ($currentPassword === '' || $data['hash'] === '' || !password_verify($currentPassword, $data['hash'])) {
+            throw new \InvalidArgumentException('Current password is incorrect.');
         }
 
         if (strlen($newPassword) < self::MIN_PASSWORD_LENGTH) {
@@ -526,8 +586,7 @@ final class AuthManager
 
         if (!$this->writeAuthData($newHash, 0, 0)) {
             throw new \RuntimeException(
-                'Unable to write "' . PathGuard::baseName($this->authFilePath) . '" (directory is not writable). '
-                . 'Set DEFAULT_PASSWORD_HASH manually in filedock.php to: ' . $newHash
+                'Unable to write "' . PathGuard::baseName($this->authFilePath) . '" (directory is not writable).'
             );
         }
 
@@ -535,6 +594,7 @@ final class AuthManager
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_regenerate_id(true);
         }
+        $_SESSION['fm_last_rotated_at'] = time();
     }
 
     /**
@@ -590,22 +650,6 @@ final class AuthManager
         }
 
         return hash_equals($sessionToken, $token);
-    }
-
-    /**
-     * Check whether a non-default password hash is configured.
-     *
-     * @param array{hash: string, failed_attempts: int, locked_until: int} $data
-     * @return bool
-     */
-    private function hasCustomPassword(array $data): bool
-    {
-        if ($data['hash'] !== '') {
-            return true;
-        }
-
-        return $this->defaultPasswordHash !== ''
-            && !hash_equals(self::BUILTIN_DEFAULT_HASH, $this->defaultPasswordHash);
     }
 
     /**
@@ -3882,10 +3926,8 @@ final class FileManagerController
      */
     public function __construct(array $config)
     {
-        $defaultHash = (string) ($config['DEFAULT_PASSWORD_HASH'] ?? ($config['PASSWORD_HASH'] ?? ''));
         $this->auth = new AuthManager(
-            !empty($config['AUTH_ENABLED']),
-            $defaultHash
+            !empty($config['AUTH_ENABLED'])
         );
         $this->guard = new PathGuard((string) ($config['ROOT_DIR'] ?? __DIR__));
         $this->fs = new FileSystemService($this->guard);
@@ -3916,7 +3958,11 @@ final class FileManagerController
         $action = isset($_GET['action']) ? (string) $_GET['action'] : '';
 
         if (!$this->auth->isAuthenticated()) {
-            $this->renderLoginPage('');
+            if ($this->auth->needsSetup()) {
+                $this->renderSetupPage('');
+            } else {
+                $this->renderLoginPage('');
+            }
             return;
         }
 
@@ -3975,6 +4021,11 @@ final class FileManagerController
      */
     private function handlePost(): void
     {
+        if (isset($_POST['fm_setup_submit'])) {
+            $this->handleSetupPost();
+            return;
+        }
+
         if (isset($_POST['fm_login_submit'])) {
             $this->handleLoginPost();
             return;
@@ -4129,6 +4180,31 @@ final class FileManagerController
      *
      * @return void
      */
+    /**
+     * Process first-run initial password setup form submission.
+     *
+     * @return void
+     */
+    private function handleSetupPost(): void
+    {
+        $csrf = isset($_POST['csrf_token']) ? (string) $_POST['csrf_token'] : '';
+        if (!$this->auth->verifyCsrf($csrf)) {
+            $this->renderSetupPage('Invalid security token. Please try again.');
+            return;
+        }
+
+        $pass = isset($_POST['password']) ? (string) $_POST['password'] : '';
+        $confirm = isset($_POST['confirm_password']) ? (string) $_POST['confirm_password'] : '';
+        $rememberMe = !empty($_POST['remember_me']) && (string) $_POST['remember_me'] === '1';
+        if ($this->auth->setupPassword($pass, $confirm, $rememberMe)) {
+            header('Location: ' . $this->getSelfUrl());
+            exit;
+        }
+
+        $err = $this->auth->getLastError();
+        $this->renderSetupPage($err !== '' ? $err : 'Unable to complete initial setup.');
+    }
+
     private function handleLoginPost(): void
     {
         $csrf = isset($_POST['csrf_token']) ? (string) $_POST['csrf_token'] : '';
@@ -4298,6 +4374,25 @@ input[type="checkbox"] {
     margin-block-end: 14px;
     & label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-block-end: 6px; }
 }
+.pw-wrap { position: relative; display: flex; align-items: center; }
+.pw-wrap .input { padding-inline-end: 38px; }
+.pw-toggle {
+    position: absolute;
+    inset-inline-end: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0;
+    &:hover { color: var(--text); }
+    &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+}
 .input {
     width: 100%;
     min-height: 38px;
@@ -4392,7 +4487,26 @@ input[type="checkbox"] {
     .gh-link:hover { color: var(--text); background: var(--surface-2); }
 }
 @media (max-width: 47.99rem), (pointer: coarse) {
-    .input { font-size: 16px; }
+    .pw-wrap { position: relative; display: flex; align-items: center; }
+.pw-wrap .input { padding-inline-end: 38px; }
+.pw-toggle {
+    position: absolute;
+    inset-inline-end: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0;
+    &:hover { color: var(--text); }
+    &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+}
+.input { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -4451,7 +4565,7 @@ HTML
      */
     private function getGithubLinkHtml(): string
     {
-        return '<a class="gh-link" href="https://github.com/mahyardyn/file-dock" target="_blank" rel="noopener noreferrer"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.58.23 2.75.11 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg><span>FileDock v1.0.0 &middot; MIT</span></a>';
+        return '<a class="gh-link" href="https://github.com/mahyardyn/file-dock" target="_blank" rel="noopener noreferrer"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.58.23 2.75.11 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg><span>FileDock v1.2.0 &middot; MIT</span></a>';
     }
 
     /**
@@ -4460,6 +4574,106 @@ HTML
      * @param string $errorMessage
      * @return void
      */
+    /**
+     * Render the first-run initial setup page for creating the administrator password.
+     *
+     * @param string $errorMessage
+     * @return void
+     */
+    private function renderSetupPage(string $errorMessage): void
+    {
+        $csrf = htmlspecialchars($this->auth->getCsrfToken(), ENT_QUOTES, 'UTF-8');
+        $selfUrl = htmlspecialchars($this->getSelfUrl(), ENT_QUOTES, 'UTF-8');
+        $errorHtml = $errorMessage !== ''
+            ? '<div class="alert-error" role="alert">' . htmlspecialchars($errorMessage, ENT_QUOTES, 'UTF-8') . '</div>'
+            : '';
+
+        header('Content-Type: text/html; charset=utf-8');
+        header('X-Robots-Tag: noindex, nofollow, noarchive');
+        header('X-Frame-Options: DENY');
+        header('X-Content-Type-Options: nosniff');
+        $html = <<<'HTML'
+__HEAD_PREFIX__
+<style>
+__BASE_CSS__
+body {
+    min-height: var(--vvh, 100dvh);
+    display: grid;
+    place-items: center;
+    padding-block: clamp(12px, 4vw, 24px);
+    padding-inline: max(clamp(12px, 4vw, 24px), env(safe-area-inset-left, 0px)) max(clamp(12px, 4vw, 24px), env(safe-area-inset-right, 0px));
+}
+.login-wrap { width: min(380px, 100%); }
+.login-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: clamp(18px, 5vw, 28px);
+    box-shadow: var(--shadow-md);
+}
+.brand { margin-block-end: 6px; }
+h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.015em; }
+.subtitle { margin: 0 0 20px; font-size: 13px; color: var(--muted); }
+.field-check { margin-block: 10px 14px; }
+.check-label { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+.check-label input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.login-btn { width: 100%; min-height: 42px; margin-block-start: 4px; font-size: 14px; font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="login-wrap">
+<main class="login-card">
+    <div class="brand">
+        __BRAND_BADGE__
+        <h1>FileDock</h1>
+    </div>
+    <p class="subtitle">Initial Setup — Create an administrator password (minimum 8 characters).</p>
+    __ERROR_HTML__
+    <form method="post" action="__SELF_URL__">
+        <input type="hidden" name="csrf_token" value="__CSRF__">
+        <input type="hidden" name="fm_setup_submit" value="1">
+        <div class="field">
+            <label for="password">New Password</label>
+            <div class="pw-wrap">
+                <input type="password" id="password" name="password" class="input" autocomplete="new-password" minlength="8" required autofocus>
+                <button type="button" class="pw-toggle" aria-label="Show password" title="Show password"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
+            </div>
+        </div>
+        <div class="field">
+            <label for="confirm_password">Confirm Password</label>
+            <div class="pw-wrap">
+                <input type="password" id="confirm_password" name="confirm_password" class="input" autocomplete="new-password" minlength="8" required>
+                <button type="button" class="pw-toggle" aria-label="Show password" title="Show password"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
+            </div>
+        </div>
+        <div class="field-check">
+            <label class="check-label" for="remember_me">
+                <input type="checkbox" id="remember_me" name="remember_me" value="1">
+                <span>Keep me signed in for 7 days</span>
+            </label>
+        </div>
+        <button type="submit" class="btn btn-primary login-btn">Create Password &amp; Sign In</button>
+    </form>
+</main>
+<footer class="gh-footer center">
+    __GITHUB_LINK__
+</footer>
+</div>
+<script>(function(){var vv=window.visualViewport;if(vv){function sync(){document.documentElement.style.setProperty('--vvh',Math.round(vv.height)+'px');}sync();vv.addEventListener('resize',sync);vv.addEventListener('scroll',sync);window.addEventListener('resize',sync);}document.querySelectorAll('.pw-toggle').forEach(function(b){b.addEventListener('click',function(){var inp=b.previousElementSibling;if(!inp)return;var show=inp.type==='password';inp.type=show?'text':'password';b.setAttribute('aria-label',show?'Hide password':'Show password');b.title=show?'Hide password':'Show password';b.innerHTML=show?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>':'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';});});})();</script>
+</body>
+</html>
+HTML;
+        echo strtr($html, [
+            '__HEAD_PREFIX__' => $this->getHeadPrefixHtml('Initial Setup — FileDock'),
+            '__BASE_CSS__' => $this->getBaseCss(),
+            '__BRAND_BADGE__' => $this->getBrandBadgeHtml(),
+            '__ERROR_HTML__' => $errorHtml,
+            '__SELF_URL__' => $selfUrl,
+            '__CSRF__' => $csrf,
+            '__GITHUB_LINK__' => $this->getGithubLinkHtml(),
+        ]);
+    }
+
     private function renderLoginPage(string $errorMessage): void
     {
         $csrf = htmlspecialchars($this->auth->getCsrfToken(), ENT_QUOTES, 'UTF-8');
@@ -4514,7 +4728,10 @@ h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.015em; }
         <input type="hidden" name="fm_login_submit" value="1">
         <div class="field">
             <label for="password">Password</label>
-            <input type="password" id="password" name="password" class="input" autocomplete="current-password" required autofocus>
+            <div class="pw-wrap">
+                <input type="password" id="password" name="password" class="input" autocomplete="current-password" required autofocus>
+                <button type="button" class="pw-toggle" aria-label="Show password" title="Show password"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
+            </div>
         </div>
         <div class="field-check">
             <label class="check-label" for="remember_me">
@@ -4529,7 +4746,7 @@ h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.015em; }
     __GITHUB_LINK__
 </footer>
 </div>
-<script>(function(){var vv=window.visualViewport;if(!vv)return;function sync(){document.documentElement.style.setProperty('--vvh',Math.round(vv.height)+'px');}sync();vv.addEventListener('resize',sync);vv.addEventListener('scroll',sync);window.addEventListener('resize',sync);})();</script>
+<script>(function(){var vv=window.visualViewport;if(vv){function sync(){document.documentElement.style.setProperty('--vvh',Math.round(vv.height)+'px');}sync();vv.addEventListener('resize',sync);vv.addEventListener('scroll',sync);window.addEventListener('resize',sync);}document.querySelectorAll('.pw-toggle').forEach(function(b){b.addEventListener('click',function(){var inp=b.previousElementSibling;if(!inp)return;var show=inp.type==='password';inp.type=show?'text':'password';b.setAttribute('aria-label',show?'Hide password':'Show password');b.title=show?'Hide password':'Show password';b.innerHTML=show?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>':'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';});});})();</script>
 </body>
 </html>
 HTML;
@@ -4888,7 +5105,7 @@ tbody tr.selected, tbody tr.row-active { background: var(--accent-soft); }
     flex-direction: column;
     gap: 2px;
     max-height: 75dvh;
-    overflow-y: auto;
+    overflow: auto;
     &.open { display: flex; }
 }
 .menu-item {
@@ -5110,6 +5327,8 @@ dialog {
     line-height: 1.55;
     outline: none;
     tab-size: 4;
+    white-space: pre;
+    overflow-x: auto;
 }
 .editor-meta { margin-inline-end: auto; font-size: 12px; color: var(--muted); }
 .preview-stage {
@@ -5178,7 +5397,7 @@ dialog {
 }
 .terminal-output {
     flex: 1 1 auto;
-    overflow-y: auto;
+    overflow: auto;
     padding: 12px;
     font-size: 13px;
     line-height: 1.5;
@@ -5189,8 +5408,8 @@ dialog {
 .terminal-banner { color: #8a93a2; margin-block-end: 8px; font-size: 12px; }
 .terminal-entry { margin-block-end: 8px; }
 .terminal-cmd-prompt { color: #2dd4bf; font-weight: 600; margin-inline-end: 8px; }
-.terminal-stdout { white-space: pre-wrap; word-break: break-word; }
-.terminal-stderr { white-space: pre-wrap; word-break: break-word; color: #fca5a5; }
+.terminal-stdout { white-space: pre; }
+.terminal-stderr { white-space: pre; color: #fca5a5; }
 .terminal-input-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-block-start: 1px solid #272c36; background: #14171c; }
 .terminal-prompt-label { color: #2dd4bf; font-size: 13px; font-weight: 600; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-input { flex: 1 1 auto; min-width: 0; background: transparent; border: 0; color: #f0f2f5; font-size: 13px; outline: none; }
