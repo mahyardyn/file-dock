@@ -92,6 +92,12 @@ You can rename `filedock.php` to any filename (such as `ops-panel.php` or `files
 
 ## Changelog
 
+### v1.3.0
+
+- **Security:** Exclude `.filedock-auth.php` from Phar archives in `FileSystemService::addDirToPhar()` and enforce `assertNotSelf()` on single-item `mv` in `VirtualConsoleService::cmdCopyOrMove()`.
+- **Bug Fixes:** Preserve `PharData` compression support in `applyListingData()` when `ZipArchive` is unavailable, and deduplicate repeated OS strings in `ServerInfoService::getInfo()`.
+- **UX & Cleanup:** Display the server `upload_max_filesize` limit in `#modal-upload`, remove duplicate mobile `.pw-wrap` CSS rules, and clean up duplicate PHPDoc blocks.
+
 ### v1.2.0
 
 - **First-Run Setup:** Remove the hardcoded default `admin` password and introduce a dedicated **Initial Setup** flow when `.filedock-auth.php` does not exist yet, requiring an administrator password (minimum 8 characters) with confirmation before signing in.

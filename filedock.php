@@ -6,7 +6,7 @@
  * Designed for shared hosting, VPS, and local environments using native PHP SPL and standard extensions.
  *
  * @package   FileDock
- * @version   1.2.0
+ * @version   1.3.0
  * @author    Mahyar Dayani <Mahyar.Dayani@Gmail.com>
  * @copyright 2026 Mahyar Dayani
  * @license   MIT https://opensource.org/licenses/MIT
@@ -1284,12 +1284,6 @@ final class FileSystemService
     }
 
     /**
-     * Read text file contents and metadata for the built-in editor.
-     *
-     * @param string $relPath
-     * @return array<string, mixed>
-     */
-    /**
      * Read file contents for editing or read-only viewing.
      *
      * @param string $relPath
@@ -1694,7 +1688,7 @@ final class FileSystemService
         $baseLen = strlen($dirAbs) + 1;
         foreach ($it as $item) {
             /** @var \SplFileInfo $item */
-            if ($item->isLink()) {
+            if ($item->isLink() || $item->getFilename() === PathGuard::AUTH_FILENAME) {
                 continue;
             }
             $subPath = str_replace('\\', '/', substr($item->getPathname(), $baseLen));
@@ -2395,10 +2389,21 @@ final class ServerInfoService
             }
         }
 
+        $os = PHP_OS;
+        if (function_exists('php_uname')) {
+            $s = trim((string) php_uname('s'));
+            $r = trim((string) php_uname('r'));
+            if ($s !== '') {
+                $os = ($r !== '' && strcasecmp($r, $s) !== 0) ? ($s . ' ' . $r) : $s;
+            } elseif ($r !== '') {
+                $os = $r;
+            }
+        }
+
         return [
             'phpVersion' => PHP_VERSION,
             'sapi' => PHP_SAPI,
-            'os' => function_exists('php_uname') ? (php_uname('s') . ' ' . php_uname('r')) : PHP_OS,
+            'os' => $os,
             'serverSoftware' => isset($_SERVER['SERVER_SOFTWARE']) ? (string) $_SERVER['SERVER_SOFTWARE'] : 'CLI / Unknown',
             'rootDir' => $rootDir,
             'serverTime' => date('Y-m-d H:i:s') . ' (' . date_default_timezone_get() . ')',
@@ -3195,6 +3200,8 @@ final class VirtualConsoleService
         }
 
         if ($isMove) {
+            $this->guard->assertNotSelf($srcAbs);
+            $this->guard->assertNotSelf($targetAbs);
             if (!@rename($srcAbs, $targetAbs)) {
                 return $this->result('mv: failed to move \'' . $srcRel . '\'', $cwdRel, 1, false, false);
             }
@@ -4176,11 +4183,6 @@ final class FileManagerController
     }
 
     /**
-     * Process login form submission and redirect or render errors.
-     *
-     * @return void
-     */
-    /**
      * Process first-run initial password setup form submission.
      *
      * @return void
@@ -4487,26 +4489,7 @@ input[type="checkbox"] {
     .gh-link:hover { color: var(--text); background: var(--surface-2); }
 }
 @media (max-width: 47.99rem), (pointer: coarse) {
-    .pw-wrap { position: relative; display: flex; align-items: center; }
-.pw-wrap .input { padding-inline-end: 38px; }
-.pw-toggle {
-    position: absolute;
-    inset-inline-end: 6px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    padding: 0;
-    &:hover { color: var(--text); }
-    &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-}
-.input { font-size: 16px; }
+    .input { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -4565,15 +4548,9 @@ HTML
      */
     private function getGithubLinkHtml(): string
     {
-        return '<a class="gh-link" href="https://github.com/mahyardyn/file-dock" target="_blank" rel="noopener noreferrer"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.58.23 2.75.11 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg><span>FileDock v1.2.0 &middot; MIT</span></a>';
+        return '<a class="gh-link" href="https://github.com/mahyardyn/file-dock" target="_blank" rel="noopener noreferrer"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.58.23 2.75.11 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg><span>FileDock v1.3.0 &middot; MIT</span></a>';
     }
 
-    /**
-     * Render the standalone login page.
-     *
-     * @param string $errorMessage
-     * @return void
-     */
     /**
      * Render the first-run initial setup page for creating the administrator password.
      *
@@ -4793,6 +4770,8 @@ HTML;
                 'bz2' => extension_loaded('bz2'),
             ],
             'extractCapabilities' => FileSystemService::getExtractCapabilities(),
+            'uploadMaxFilesize' => (string) ini_get('upload_max_filesize'),
+            'postMaxSize' => (string) ini_get('post_max_size'),
             'selfUrl' => $this->getSelfUrl(),
             'initialListing' => $initialListing,
         ];
@@ -5841,6 +5820,7 @@ dialog {
             </span>
             <span class="fw-600">Click to choose files or drag &amp; drop</span>
             <span class="hint-text">Uploading to: <strong id="upload-dest-label">Root</strong></span>
+            <span id="upload-max-hint" class="hint-text"></span>
         </button>
         <input type="file" id="upload-file-input" multiple class="hidden">
         <label class="chmod-check mt-12"><input type="checkbox" id="upload-overwrite"> Overwrite existing files</label>
@@ -6105,7 +6085,7 @@ dialog {
         state.currentPath = data.currentPath;
         state.breadcrumbs = data.breadcrumbs;
         state.items = data.items;
-        state.zipSupported = Boolean(data.zipSupported);
+        state.zipSupported = Boolean(data.zipSupported) || COMPRESS_FORMATS.length > 0;
         if (data.extractCapabilities) state.extractCapabilities = data.extractCapabilities;
         state.selected.clear();
         const targetHash = state.currentPath ? '#' + encodeURIComponent(state.currentPath) : '';
@@ -6523,6 +6503,10 @@ dialog {
 
     function openUploadModal(preselected = null) {
         el('upload-dest-label').textContent = state.currentPath || 'Root';
+        const maxHint = el('upload-max-hint');
+        if (maxHint) {
+            maxHint.textContent = BOOTSTRAP.uploadMaxFilesize ? `Max file size: ${BOOTSTRAP.uploadMaxFilesize}` : '';
+        }
         el('upload-progress-wrap').classList.remove('active');
         el('upload-progress-fill').style.width = '0%';
         setUploadQueue(preselected && preselected.length ? Array.from(preselected) : []);
